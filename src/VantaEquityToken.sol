@@ -200,7 +200,7 @@ contract VantaEquityToken is ERC20Upgradeable, AccessControlUpgradeable, Pausabl
 
     // ---------------------------------- external ---------------------------------------- //
 
-    // ── Supply ──
+    // ── Supply ── //
 
     /// @notice Mints tokens against shares the custodian has bought on NGX.
     /// @dev Reverts unless the recipient passes compliance, the caller cannot attest, and the latest
@@ -374,6 +374,16 @@ contract VantaEquityToken is ERC20Upgradeable, AccessControlUpgradeable, Pausabl
         account.owedFunded = 0;
         $.xNgn.safeTransfer(msg.sender, amount);
         emit DividendClaimed(msg.sender, amount);
+    }
+
+    function claimFor(address account) external nonReentrant {
+        VantaEquityTokenStorage storage $ = _getVantaStorage();
+        _settle($, account);
+        uint256 amount = $.accounts[account].owedFunded;
+        if (amount == 0) revert VantaEquityToken__NothingToClaim();
+        $.accounts[account].owedFunded = 0;
+        $.xNgn.safeTransfer(account, amount); // always sent to `account`, never to msg.sender
+        emit DividendsClaimed(account, amount);
     }
 
     /// @notice Checkpoints `account`'s accrued dividends. Anyone can call it.
