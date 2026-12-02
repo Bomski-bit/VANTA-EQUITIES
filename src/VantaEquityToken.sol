@@ -376,14 +376,18 @@ contract VantaEquityToken is ERC20Upgradeable, AccessControlUpgradeable, Pausabl
         emit DividendClaimed(msg.sender, amount);
     }
 
+    /// @notice Claims `account`'s funded dividends in xNGN. Anyone can call it.
+    /// @dev Claims the funded dividends for a specific account.
     function claimFor(address account) external nonReentrant {
         VantaEquityTokenStorage storage $ = _getVantaStorage();
         _settle($, account);
+
         uint256 amount = $.accounts[account].owedFunded;
         if (amount == 0) revert VantaEquityToken__NothingToClaim();
+
         $.accounts[account].owedFunded = 0;
         $.xNgn.safeTransfer(account, amount); // always sent to `account`, never to msg.sender
-        emit DividendsClaimed(account, amount);
+        emit DividendClaimed(account, amount);
     }
 
     /// @notice Checkpoints `account`'s accrued dividends. Anyone can call it.

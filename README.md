@@ -2,7 +2,7 @@
 
 **Attestation-backed tokenization of Nigerian Exchange (NGX) equities, with naira-denominated dividends and native DeFi composability.**
 
-> **Status:** Pre-build design document (October 2026). Nothing in this repository is deployed yet. This README records the architecture, the decisions behind it, and the trade-offs that come with them, so the build can be checked against it.
+> **Status:** Contracts implemented; test suite (unit, fuzz, invariant) in progress. Nothing in this repository is deployed yet. Sepolia deployment follows test completion. This README records the architecture, the decisions behind it, and the trade-offs that come with them, so the build can be checked against it.
 >
 > **Network target (v1):** Ethereum Sepolia testnet only.
 
@@ -11,7 +11,7 @@ Vanta is one of three projects in the **NEXUS** portfolio:
 | Project | Role | Status |
 |---|---|---|
 | **Nexus Protocol** | CDP-style overcollateralized stablecoin, **xNGN**, pegged to the Nigerian naira | Built, tested, deployed (Sepolia, Base Sepolia, Arbitrum Sepolia) |
-| **Vanta Equities** | Tokenized NGX equities, 1 token = 1 custodian-held share | This repository (design stage) |
+| **Vanta Equities** | Tokenized NGX equities, 1 token = 1 custodian-held share | This repository (contracts implemented, tests in progress) |
 | **Strata Exchange** | Oracle-priced DEX with xNGN as the base pair for all RWA listings | Planned |
 
 The three are designed to stand on their own but connect cleanly. Vanta tokens become **Nexus collateral**, Vanta dividends are paid in **xNGN**, and Vanta tokens trade against xNGN on **Strata**.
@@ -33,10 +33,9 @@ The three are designed to stand on their own but connect cleanly. Vanta tokens b
 11. [Integrations](#11-integrations)
 12. [Trust assumptions and known limitations](#12-trust-assumptions-and-known-limitations)
 13. [Regulatory assumptions](#13-regulatory-assumptions)
-14. [Repository layout (planned)](#14-repository-layout-planned)
+14. [Repository layout](#14-repository-layout)
 15. [Tooling and getting started](#15-tooling-and-getting-started)
 16. [Roadmap](#16-roadmap)
-17. [Further documentation](#17-further-documentation)
 
 ---
 
@@ -75,8 +74,8 @@ Vanta explores what an on-chain NGX equity looks like when it is designed for na
    → entitlement recorded at                → tokens escrowed
      qualification date                     → custodian transfers/sells shares
    → custodian funds xNGN (net of 10%         off-chain, then burns tokens
-     WHT) on payment day                    
-   → holders claim xNGN                     
+     WHT) on payment day
+   → holders claim xNGN
 ```
 
 ---
@@ -93,15 +92,14 @@ Vanta explores what an on-chain NGX equity looks like when it is designed for na
 | `VantaOracle` | UUPS proxy | NGN price per share for each ticker, with market-calendar-aware staleness and per-update deviation bounds |
 | `VantaCompliance` | UUPS proxy | KYC registry plus transfer policy (`EDGES_ONLY` or `FULL_ALLOWLIST`) |
 | `VantaRedemptionManager` | UUPS proxy | Escrows tokens for redemption requests; the custodian settles off-chain, then burns or rejects |
-| `VantaTreasury` | Simple (Ownable) | Receives Vanta's own protocol-held dividends (e.g. on tokens sitting in redemption escrow) |
+| `VantaTreasury` | Simple (`Ownable2Step`) | Receives Vanta's own protocol-held dividends (e.g. on tokens sitting in redemption escrow) |
 | `VantaCollateralAdapter` | Immutable, one per ticker | Presents price-per-*token* as an `AggregatorV3Interface` feed for `NexusOracle` |
 
-**Internal modules and libraries**
+**Libraries and interfaces**
 
-- `VantaSplits` (abstract): the `sharesPerToken` multiplier and conversion helpers.
-- `VantaDividends` (abstract): the accumulator, dividend records and settlement logic.
 - `MarketCalendar` (library): WAT session logic, weekend handling and holiday lookups.
-- `VantaErrors` and `VantaEvents`, plus interfaces `IVantaEquityToken`, `IVantaAttestation`, `IVantaOracle`, `IVantaCompliance`.
+- Interfaces: `IVantaEquityToken`, `IVantaAttestation`, `IVantaOracle`, `IVantaCompliance`.
+- Split, dividend, error and event logic currently live inside `VantaEquityToken`.
 
 ### Dependency diagram
 
@@ -145,7 +143,7 @@ Each decision is listed with the reason it was chosen and the caveats it creates
 
 **Caveats:**
 - `balanceOf` never changes because of a split. `sharesPerToken` is applied only in pricing, redemption, the reserve check and dividend maths.
-- The multiplier and the oracle price must change together. The ticker is paused across a split until both are updated.
+- The multiplier and the oracle price must change together. `executeSplit` can only run while the ticker is paused. Operational rule: the pauser must not unpause until the oracle reflects the post-split price.
 - Redemptions must convert to whole shares.
 
 ### D3. Market-calendar-aware staleness
@@ -167,7 +165,7 @@ Each decision is listed with the reason it was chosen and the caveats it creates
 
 **Caveats:**
 - Both sender and receiver must be settled in `_update` before balances change.
-- The accumulator is scaled by 1e27 and rounding dust is tracked.
+- The accumulator is scaled by 1e27 to keep rounding loss negligible.
 - The custodian converts naira to xNGN, so an xNGN depeg changes the real value holders receive.
 - `claim()` follows checks-effects-interactions (CEI) ordering.
 
@@ -228,9 +226,10 @@ function toShares(uint256 tokens) public view returns (uint256) {
 
 1. Checks that the ticker is not paused.
 2. Checks `compliance.canMint(to)`, which requires a KYC-verified recipient in both modes.
-3. Checks that the latest attestation is no older than `maxAttestationAge`.
-4. Checks `toShares(totalSupply + amount) ≤ attestedShares × 1e18`.
-5. Mints and emits `Minted(to, amount, tradeRef)`. `tradeRef` links the mint to the custodian's off-chain NGX purchase.
+3. Reverts if the caller also holds `ATTESTOR_ROLE` on the attestation registry, so one key can never both attest and mint.
+4. Checks that the latest attestation is no older than `maxAttestationAge`.
+5. Checks `toShares(totalSupply + amount) ≤ attestedShares × 1e18`. The required share count is rounded up, so the reserve check can never under-count.
+6. Mints and emits `Minted(to, amount, tradeRef)`. `tradeRef` links the mint to the custodian's off-chain NGX purchase.
 
 ### Splits and reverse splits
 
@@ -238,9 +237,9 @@ function toShares(uint256 tokens) public view returns (uint256) {
 
 - `sharesPerToken = sharesPerToken × numerator / denominator`
 - No balance changes and no `Transfer` events.
-- The ticker stays paused until `VantaOracle` has a post-split price, so the adapter never pairs a new multiplier with an old price.
+- Operational rule: the ticker must stay paused until `VantaOracle` has a post-split price, so the adapter never pairs a new multiplier with an old price.
 
-**Worked example:** DANGCEM trades at ₦500 per share. A holder owns 100 tokens worth ₦50,000. After a 2-for-1 split, the share price is ₦250 and `sharesPerToken = 2e18`. The holder still owns 100 tokens, but each token now represents 2 shares. The token price is 2 × ₦250 = ₦500, so the position is still worth ₦50,000.
+**Worked example (illustrative figures):** DANGCEM trades at ₦500 per share. A holder owns 100 tokens worth ₦50,000. After a 2-for-1 split, the share price is ₦250 and `sharesPerToken = 2e18`. The holder still owns 100 tokens, but each token now represents 2 shares. The token price is 2 × ₦250 = ₦500, so the position is still worth ₦50,000.
 
 ### Redemption
 
@@ -261,7 +260,7 @@ sequenceDiagram
     participant Cu as Custodian / Distributor
     participant T as VantaEquityToken
     participant H as Holder
-    Co->>Cu: Declares ₦26 gross per share, qualification date, payment date
+    Co->>Cu: Declares gross dividend per share, qualification date, payment date
     Cu->>T: pause() shortly before qualification
     Cu->>T: recordEntitlement(grossPerShare, whtBps=1000, deadline)
     Cu->>T: unpause()
@@ -281,14 +280,14 @@ netTotal     = netPerToken × totalSupply / 1e18
 rewardPerToken += netPerToken × 1e9          // scaled to 1e27
 ```
 
-**Worked example (using MTN Nigeria's 2026 interim dividend):**
+**Worked example (illustrative figures):**
 
 | Item | Value |
 |---|---|
 | Gross per share | ₦26.00 |
 | WHT (10%) | ₦2.60 |
 | Net per share | ₦23.40 |
-| Total supply | 1,000,000 tokens (`sharesPerToken = 1`) |
+| Total supply | 1,000,000 tokens (`sharesPerToken = 1e18`, i.e. 1 share per token) |
 | xNGN the custodian must fund | 23,400,000 |
 | Holder with 500 tokens can claim | 11,700 xNGN |
 
@@ -307,7 +306,7 @@ Because there is at most one unfunded dividend per ticker, this split can always
 
 ### Records
 
-Each dividend stores `grossPerShare`, `whtBps`, `netPerToken`, `netTotal`, `sharesPerTokenAtRecord`, `recordedAt`, `fundingDeadline` and `funded`. If funding is still missing after the deadline, the contract emits `DividendFundingOverdue(id)`.
+Each dividend stores `grossPerShare`, `whtBps`, `netPerToken`, `netTotal`, `sharesPerTokenAtRecord`, `recordedAt`, `fundingDeadline` and `funded`. If funding is still missing after the deadline, the contract emits `DividendFundingOverdue(id, fundingDeadline)`.
 
 ---
 
@@ -351,22 +350,22 @@ Role hashes are always read from the deployed contract (`MINTER_ROLE()` and so o
 | `CALENDAR_ADMIN_ROLE` | Oracle | Ops key | Holidays and session times |
 | `DISTRIBUTOR_ROLE` | Token | Custodian treasury key | `recordEntitlement`, `fundDividend` |
 | `CORPORATE_ACTIONS_ROLE` | Token | Multisig | `executeSplit`, `setDividendRecipient` |
-| `PAUSER_ROLE` | Token, Factory | Ops key + multisig | `pause` / `unpause` |
+| `PAUSER_ROLE` | Token | Ops key + multisig | `pause` / `unpause` |
 | `COMPLIANCE_ADMIN_ROLE` | Compliance | KYC provider key | `setVerified`, allowlist |
 | `REDEMPTION_PROCESSOR_ROLE` | RedemptionManager | Custodian | `processRedemption`, `rejectRedemption` |
 
-**Separation rule:** `MINTER_ROLE` and `ATTESTOR_ROLE` must never be held by the same key. If one key both attests and mints, the reserve check can be defeated.
+**Separation rule:** `MINTER_ROLE` and `ATTESTOR_ROLE` must never be held by the same key. If one key both attests and mints, the reserve check can be defeated. **Enforced on-chain:** `mint` reverts if the caller holds `ATTESTOR_ROLE`.
 
 ---
 
 ## 10. System invariants
 
-These are checked as Foundry invariant tests.
+These will be enforced as Foundry invariant tests (in progress).
 
 1. `toShares(totalSupply) ≤ latestAttestedShares × 1e18` holds after every mint.
 2. `Σ balanceOf` is unchanged by `executeSplit`.
 3. Total claimable xNGN (`owedFunded` across all holders plus unsettled funded accrual) ≤ the token's xNGN balance.
-4. A dividend's `netTotal` equals the sum of what all holders (and redirected treasuries) can claim from it, minus rounding dust.
+4. A dividend's `netTotal` equals the sum of what all holders (and redirected treasuries) can claim from it, minus rounding.
 5. At most one unfunded dividend exists per ticker.
 6. In `FULL_ALLOWLIST` mode, no non-allowlisted address ever receives tokens.
 7. A ticker's token address equals the factory's predicted CREATE2 address and never changes.
@@ -396,6 +395,7 @@ These are checked as Foundry invariant tests.
 - **Custodian trust.** The chain can verify that attestations cover supply, but not that the shares exist. The attestation is only as good as the attestor's independence.
 - **Centralized price updates.** There is no Chainlink feed for NGX equities. Prices come from a keeper under `PRICE_UPDATER_ROLE`, constrained by deviation bounds and staleness checks.
 - **Holiday maintenance.** An unrecorded holiday makes prices look stale. An incorrectly recorded holiday makes stale prices look fresh.
+- **Split unpause is operational.** Nothing on-chain stops the pauser from unpausing before the post-split price is posted.
 - **No voting rights** pass through in v1.
 - **Naira/xNGN basis.** The value of dividends depends on xNGN holding its peg.
 - **Testnet only.** v1 uses simulated custodians, simulated prices and testnet xNGN.
@@ -406,17 +406,19 @@ These are checked as Foundry invariant tests.
 
 This is a portfolio and research project, not an offering of securities.
 
-- Tokenized securities in Nigeria fall under the SEC Nigeria's digital-asset rules. In 2026 the SEC approved tokenized securities trading on the **NASD OTC Securities Exchange** and admitted tokenized-product platforms to its **ARIP** sandbox.
+- Tokenized securities in Nigeria fall under the oversight of the Securities and Exchange Commission (SEC Nigeria) and its digital-asset rules.
 - A production version of Vanta would need SEC registration or sandbox admission, a licensed custodian and broker, and an agreement covering the CSCS custody chain.
 - Withholding tax is handled at source by registrars. Vanta assumes it receives net dividends and treats the 10% rate as final for distribution purposes.
 - Nothing here is legal or tax advice.
 
 ---
 
-## 14. Repository layout (planned)
+## 14. Repository layout
+
+Items marked *(planned)* do not exist yet.
 
 ```
-vanta-equities/
+VANTA-EQUITIES/
 ├── src/
 │   ├── VantaFactory.sol
 │   ├── VantaEquityToken.sol
@@ -426,19 +428,19 @@ vanta-equities/
 │   ├── VantaRedemptionManager.sol
 │   ├── VantaTreasury.sol
 │   ├── VantaCollateralAdapter.sol
-│   ├── modules/        VantaSplits.sol · VantaDividends.sol
-│   ├── libraries/      MarketCalendar.sol · VantaErrors.sol · VantaEvents.sol
+│   ├── libraries/      MarketCalendar.sol
 │   └── interfaces/     IVantaEquityToken.sol · IVantaAttestation.sol · IVantaOracle.sol · IVantaCompliance.sol
 ├── test/
-│   ├── unit/           one file per contract
-│   ├── fuzz/
-│   ├── invariant/      handlers + invariant suites
-│   ├── integration/    full lifecycle (mint → dividend → split → redeem)
-│   ├── fork/           Sepolia xNGN + Nexus
-│   └── mocks/          MockXNGN · MockCustodian
-├── script/             Deploy*.s.sol · ConfigureRoles.s.sol · Seed*.s.sol
-├── deployments/        sepolia.json
-└── docs/               WORKFLOW.md · COMPARISON.md · DECISIONS.md
+│   ├── BaseTest.sol
+│   ├── unit/           VantaEquityToken.t.sol (more per-contract suites planned)
+│   ├── mocks/          VantaEquityTokenV2Mock.sol
+│   ├── fuzz/           (planned)
+│   ├── invariant/      (planned) handlers + invariant suites
+│   ├── integration/    (planned) full lifecycle (mint → dividend → split → redeem)
+│   └── fork/           (planned) Sepolia xNGN + Nexus
+├── script/             (planned) Deploy*.s.sol · ConfigureRoles.s.sol · Seed*.s.sol
+├── deployments/        (planned) sepolia.json
+└── docs/               (planned) WORKFLOW.md · COMPARISON.md · DECISIONS.md
 ```
 
 ---
@@ -453,16 +455,13 @@ vanta-equities/
 - Alchemy as the RPC provider
 
 ```bash
-git clone https://github.com/Bomski-bit/vanta-equities
-cd vanta-equities
+git clone https://github.com/Bomski-bit/VANTA-EQUITIES
+cd VANTA-EQUITIES
 forge install
-forge build --skip test --skip script     # CI build (avoids initcode limit on fork tests)
-forge test                                # unit + fuzz + invariant
-forge test --match-path "test/fork/*" -j 1 --fork-block-number <pinned>
+forge build
+forge test        # test suite in progress
 aderyn .
 ```
-
-Deployment steps are in [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
 
 ---
 
@@ -470,17 +469,10 @@ Deployment steps are in [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
 
 | Phase | Scope |
 |---|---|
-| **v1 (Sepolia)** | Everything in this README: factory, tokens, attestation, oracle, compliance, dividends, splits, redemption, Nexus adapter |
+| **v1 (Sepolia)** | Everything in this README: factory, tokens, attestation, oracle, compliance, dividends, splits, redemption, Nexus adapter. Full unit, fuzz and invariant test suites, then Sepolia deployment |
 | **v1.1** | Nexus NGN-collateral path live; first Strata `VANTA/xNGN` pools |
 | **v2** | CCIP expansion (Sepolia as canonical mint chain), pass-through of treasury dividends to LPs and depositors, optional `FULL_ALLOWLIST` |
 | **Later** | Rights issues and bonus shares, mergers and delistings, governance signalling (proxy voting) |
-
----
-
-## 17. Further documentation
-
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md): build, test and deploy order, with the contents of each contract
-- [`docs/COMPARISON.md`](docs/COMPARISON.md): how Vanta compares with live tokenized-equity platforms
 
 ---
 

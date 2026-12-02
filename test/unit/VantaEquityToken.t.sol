@@ -22,26 +22,59 @@ contract VantaEquityTokenTest is BaseTest {
         assertTrue(token.hasRole(token.DEFAULT_ADMIN_ROLE(), admin));
     }
 
+    function testInitializeThroughProxySetsLinkedContracts() public view {
+        assertEq(token.attestationRegistry(), address(registry));
+        assertEq(token.compliance(), address(compliance));
+        assertEq(token.redemptionManager(), address(redemptionManager));
+        assertEq(token.xNgn(), address(xNgn));
+        assertEq(token.sharesPerToken(), 1e18);
+    }
+
     function testInitializeCalledTwiceReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        token.initialize("X", "X", "X", admin);
+        token.initialize(config);
     }
 
     function testInitializeOnImplementationReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        implementation.initialize("X", "X", "X", admin);
+        implementation.initialize(config);
     }
 
     function testInitializeZeroAdminReverts() public {
-        bytes memory initData = abi.encodeCall(VantaEquityToken.initialize, ("X", "X", "X", address(0)));
-        vm.expectRevert(VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
-        new BeaconProxy(address(beacon), initData);
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
+        config.admin = address(0);
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
+    }
+
+    function testInitializeZeroAttestationRegistryReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
+        config.attestationRegistry = address(0);
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
+    }
+
+    function testInitializeZeroComplianceReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
+        config.compliance = address(0);
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
+    }
+
+    function testInitializeZeroRedemptionManagerReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
+        config.redemptionManager = address(0);
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
+    }
+
+    function testInitializeZeroXNgnReverts() public {
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "X");
+        config.xNgn = address(0);
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__ZeroAddress.selector);
     }
 
     function testInitializeEmptyTickerReverts() public {
-        bytes memory initData = abi.encodeCall(VantaEquityToken.initialize, ("X", "X", "", admin));
-        vm.expectRevert(VantaEquityToken.VantaEquityToken__EmptyTicker.selector);
-        new BeaconProxy(address(beacon), initData);
+        VantaEquityToken.TokenConfig memory config = _tokenConfig("X", "X", "");
+        _expectInitializeRevert(config, VantaEquityToken.VantaEquityToken__EmptyTicker.selector);
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -86,13 +119,128 @@ contract VantaEquityTokenTest is BaseTest {
         _mintTo(alice, 100e18);
     }
 
+    function testMintToUnverifiedRecipientReverts() public {
+        address stranger = makeAddr("stranger");
+        vm.expectRevert(
+            abi.encodeWithSelector(VantaEquityToken.VantaEquityToken__RecipientNotVerified.selector, stranger)
+        );
+        _mintTo(stranger, 100e18);
+    }
+
+    function testMintToRecipientWithExpiredKycReverts() public {
+        vm.warp(KYC_EXPIRY);
+        _attest(address(token), INITIAL_ATTESTED_SHARES); // keep the attestation fresh so only KYC fails
+        vm.expectRevert(abi.encodeWithSelector(VantaEquityToken.VantaEquityToken__RecipientNotVerified.selector, alice));
+        _mintTo(alice, 100e18);
+    }
+
     function testFuzzMintAnyAmountTracksSupply(uint256 amountA, uint256 amountB) public {
         amountA = bound(amountA, 1, type(uint128).max);
         amountB = bound(amountB, 1, type(uint128).max);
+        _attest(address(token), type(uint128).max);
         _mintTo(alice, amountA);
         _mintTo(bob, amountB);
         assertEq(token.totalSupply(), amountA + amountB);
         assertEq(token.balanceOf(alice) + token.balanceOf(bob), token.totalSupply());
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////
+    //                          MINT: PROOF OF RESERVE
+    //////////////////////////////////////////////////////////////////////////////////////////
+
+    function testMintUpToAttestedReserveSucceeds() public {
+        uint256 maxSupply = uint256(INITIAL_ATTESTED_SHARES) * 1e18;
+        _mintTo(alice, maxSupply);
+        assertEq(token.totalSupply(), maxSupply);
+    }
+
+    function testMintAboveAttestedReserveReverts() public {
+        uint256 maxShares = uint256(INITIAL_ATTESTED_SHARES) * 1e18;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VantaEquityToken.VantaEquityToken__ExceedsAttestedReserve.selector, maxShares + 1, maxShares
+            )
+        );
+        _mintTo(alice, maxShares + 1);
+    }
+
+    function testMintCumulativeSupplyAboveReserveReverts() public {
+        uint256 maxShares = uint256(INITIAL_ATTESTED_SHARES) * 1e18;
+        _mintTo(alice, maxShares - 10e18);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VantaEquityToken.VantaEquityToken__ExceedsAttestedReserve.selector, maxShares + 1e18, maxShares
+            )
+        );
+        _mintTo(bob, 11e18);
+    }
+
+    function testMintAfterAttestationExpiresReverts() public {
+        (, uint256 asOf,) = registry.getLatest(address(token));
+        vm.warp(asOf + MAX_ATTESTATION_AGE + 1);
+        vm.expectRevert(abi.encodeWithSelector(VantaEquityToken.VantaEquityToken__StaleAttestation.selector, asOf));
+        _mintTo(alice, 1e18);
+    }
+
+    function testMintAtExactMaxAttestationAgeSucceeds() public {
+        (, uint256 asOf,) = registry.getLatest(address(token));
+        vm.warp(asOf + MAX_ATTESTATION_AGE);
+        _mintTo(alice, 1e18);
+        assertEq(token.balanceOf(alice), 1e18);
+    }
+
+    function testMintWithNoAttestationReverts() public {
+        VantaEquityToken unattested = _deployTicker("Vanta MTN Nigeria", "vMTNN", "MTNN");
+        _grantTokenRoles(unattested);
+
+        vm.expectRevert(abi.encodeWithSelector(VantaEquityToken.VantaEquityToken__StaleAttestation.selector, 0));
+        vm.prank(minter);
+        unattested.mint(alice, 1e18, TRADE_REF);
+    }
+
+    function testMintAfterReattestationAllowsMoreSupply() public {
+        uint256 maxSupply = uint256(INITIAL_ATTESTED_SHARES) * 1e18;
+        _mintTo(alice, maxSupply);
+        _attest(address(token), INITIAL_ATTESTED_SHARES + 500);
+        _mintTo(bob, 500e18);
+        assertEq(token.totalSupply(), maxSupply + 500e18);
+    }
+
+    function testMintAfterReserveShortfallReverts() public {
+        _mintTo(alice, 600_000e18);
+        _attest(address(token), 500_000); // custodian now holds less than supply
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VantaEquityToken.VantaEquityToken__ExceedsAttestedReserve.selector, 600_001e18, 500_000e18
+            )
+        );
+        _mintTo(bob, 1e18);
+    }
+
+    function testMintByMinterWhoIsAlsoAttestorReverts() public {
+        bytes32 attestorRole = registry.ATTESTOR_ROLE();
+        vm.prank(admin);
+        registry.grantRole(attestorRole, minter);
+
+        vm.expectRevert(abi.encodeWithSelector(VantaEquityToken.VantaEquityToken__MinterIsAttestor.selector, minter));
+        _mintTo(alice, 1e18);
+    }
+
+    function testFuzzMintAgainstAttestedReserveNeverExceedsIt(uint128 attestedShares, uint256 amount) public {
+        attestedShares = uint128(bound(attestedShares, 1, type(uint64).max));
+        amount = bound(amount, 1, type(uint128).max);
+        _attest(address(token), attestedShares);
+
+        uint256 maxShares = uint256(attestedShares) * 1e18;
+        if (amount > maxShares) {
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    VantaEquityToken.VantaEquityToken__ExceedsAttestedReserve.selector, amount, maxShares
+                )
+            );
+        }
+        _mintTo(alice, amount);
+        assertLe(token.totalSupply(), maxShares);
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////
@@ -189,6 +337,7 @@ contract VantaEquityTokenTest is BaseTest {
         assertEq(token.balanceOf(alice), 100e18);
         assertEq(token.ticker(), "DANGCEM");
         assertEq(second.ticker(), "MTNN");
+        assertEq(token.attestationRegistry(), address(registry));
         assertTrue(token.hasRole(token.MINTER_ROLE(), minter));
     }
 
@@ -197,5 +346,13 @@ contract VantaEquityTokenTest is BaseTest {
         vm.expectRevert();
         vm.prank(alice);
         beacon.upgradeTo(address(v2));
+    }
+
+    // --------------------------------- helpers ------------------------------------------ //
+
+    function _expectInitializeRevert(VantaEquityToken.TokenConfig memory config, bytes4 selector) internal {
+        bytes memory initData = abi.encodeCall(VantaEquityToken.initialize, (config));
+        vm.expectRevert(selector);
+        new BeaconProxy(address(beacon), initData);
     }
 }
